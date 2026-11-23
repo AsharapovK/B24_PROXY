@@ -18,12 +18,23 @@ router.post("/b24-invoice", (req, res) => {
     return res.status(401).json({ ok: false, error: "Unauthorized" });
   }
 
-  const rawId = req.body?.id || req.query?.id || req.body?.data?.FIELDS?.ID;
+  const rawId =
+    req.body?.id ||
+    req.body?.ID ||
+    req.query?.id ||
+    req.query?.ID ||
+    req.body?.data?.FIELDS?.ID ||
+    req.body?.data?.id ||
+    req.body?.document_id?.[2] ||
+    req.body?.["document_id[2]"];
   if (!rawId) {
     return res.status(400).json({ ok: false, error: "Missing invoice ID" });
   }
 
-  const invoiceId = String(rawId).trim();
+  let invoiceId = String(rawId).trim();
+  if (invoiceId.includes("_")) {
+    invoiceId = invoiceId.split("_").pop();
+  }
   res.status(200).json({ ok: true, queued: invoiceId });
 
   // Постановка в очередь с debounce

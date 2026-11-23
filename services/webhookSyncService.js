@@ -50,15 +50,25 @@ export function verifyWebhookToken(req, explicitToken) {
 
   const tokenCandidate =
     req.body?.auth?.application_token ||
+    req.body?.["auth[application_token]"] ||
+    req.body?.token ||
+    req.body?.application_token ||
     req.query?.token ||
+    req.query?.["auth[application_token]"] ||
+    req.query?.application_token ||
     req.headers?.["x-webhook-token"] ||
     null;
 
   if (!tokenCandidate || typeof tokenCandidate !== "string") {
+    console.warn(`[WebhookSync] Token candidate missing. queryKeys=${JSON.stringify(Object.keys(req.query || {}))}, bodyKeys=${JSON.stringify(Object.keys(req.body || {}))}`);
     return false;
   }
 
-  return tokenCandidate === expectedToken;
+  const match = tokenCandidate.trim() === expectedToken.trim();
+  if (!match) {
+    console.warn(`[WebhookSync] Token mismatch. receivedLen=${tokenCandidate.trim().length}, expectedLen=${expectedToken.trim().length}`);
+  }
+  return match;
 }
 
 /**
