@@ -422,7 +422,21 @@ test("Express webhook router handles /b24-invoice, /b24-deal-delete, /b24-invoic
     assert.equal(nonSmartBody.ok, true);
     assert.equal(nonSmartBody.ignored, true);
 
-    // 6. Status check
+    // 6. Successful /b24-deal-contacts
+    const dealContactsRes = await fetch(`${baseUrl}/b24-deal-contacts`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-webhook-token": "test_token_xyz",
+      },
+      body: JSON.stringify({ data: { FIELDS: { ID: "7771" } } }),
+    });
+    assert.equal(dealContactsRes.status, 200);
+    const dealContactsBody = await dealContactsRes.json();
+    assert.equal(dealContactsBody.ok, true);
+    assert.equal(dealContactsBody.queuedDealId, "7771");
+
+    // 7. Status check
     const statusRes = await fetch(`${baseUrl}/status`);
     assert.equal(statusRes.status, 200);
     const statusBody = await statusRes.json();

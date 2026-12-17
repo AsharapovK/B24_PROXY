@@ -1,8 +1,11 @@
 import fs from "fs";
 import { syncInvoicesBatch, handleDealDelete, handleInvoiceDelete } from "./invoiceSync.js";
+import { syncDealContactsForDeals } from "./dealContactsSync.js";
 
 const pendingInvoiceIds = new Set();
+const pendingDealIdsForContacts = new Set();
 let batchTimer = null;
+let dealContactsBatchTimer = null;
 let lastWebhookAt = null;
 let webhookCountSinceReset = 0;
 
@@ -124,6 +127,47 @@ export function scheduleInvoiceSync(invoiceId, {
 }
 
 /**
+ * Планирует пакетную синхронизацию контактов сделок с debounce (по умолчанию 1.5 сек).
+ */
+export function scheduleDealContactsSync(dealId, {
+  debounceMs = 1500,
+  syncDealsFn = syncDealContactsForDeals,
+  onSuccess,
+  onError,
+} = {}) {
+  const idStr = String(dealId).trim();
+  if (/^\d+$/.test(idStr)) {
+    pendingDealIdsForContacts.add(idStr);
+  }
+  lastWebhookAt = new Date().toISOString();
+  webhookCountSinceReset++;
+
+  if (dealContactsBatchTimer) {
+    clearTimeout(dealContactsBatchTimer);
+  }
+
+  dealContactsBatchTimer = setTimeout(async () => {
+    dealContactsBatchTimer = null;
+    const dealIds = Array.from(pendingDealIdsForContacts);
+    pendingDealIdsForContacts.clear();
+
+    if (dealIds.length === 0) return;
+
+    try {
+      const res = await syncDealsFn(dealIds);
+      if (onSuccess) onSuccess(res);
+    } catch (err) {
+      if (onError) onError(err);
+      else {
+        console.error(`[WebhookSync] Ошибка синхронизации контактов сделок (${dealIds.join(",")}):`, err?.message || err);
+      }
+    }
+  }, debounceMs);
+
+  return dealContactsBatchTimer;
+}
+
+/**
  * Возвращает статистику работы обработчика вебхуков.
  */
 export function getWebhookStatus() {
@@ -131,6 +175,7 @@ export function getWebhookStatus() {
     lastWebhookAt,
     webhookCountSinceReset,
     pendingCount: pendingInvoiceIds.size,
+    pendingDealContactsCount: pendingDealIdsForContacts.size,
   };
 }
 
@@ -142,7 +187,12 @@ export function clearPendingSyncs() {
     clearTimeout(batchTimer);
     batchTimer = null;
   }
+  if (dealContactsBatchTimer) {
+    clearTimeout(dealContactsBatchTimer);
+    dealContactsBatchTimer = null;
+  }
   pendingInvoiceIds.clear();
+  pendingDealIdsForContacts.clear();
 }
 
 /**

@@ -2,6 +2,7 @@ import express from "express";
 import {
   verifyWebhookToken,
   scheduleInvoiceSync,
+  scheduleDealContactsSync,
   handleDealDelete,
   handleInvoiceDelete,
   getWebhookStatus,
@@ -90,6 +91,39 @@ router.post("/b24-invoice-delete", (req, res) => {
   handleInvoiceDelete(invoiceId).catch((err) => {
     console.error(`[WebhookSync] Ошибка Soft Delete для счета ${invoiceId}:`, err?.message || err);
   });
+});
+
+/**
+ * Прием события создания/изменения сделки (ONCRMDEALADD / ONCRMDEALUPDATE) для актуализации привязанных контактов.
+ * POST /api/webhook/b24-deal-contacts
+ */
+router.post("/b24-deal-contacts", (req, res) => {
+  if (!verifyWebhookToken(req)) {
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  }
+
+  const rawDealId =
+    req.body?.data?.FIELDS?.ID ||
+    req.body?.id ||
+    req.body?.ID ||
+    req.query?.id ||
+    req.query?.ID ||
+    req.body?.document_id?.[2] ||
+    req.body?.["document_id[2]"];
+  if (!rawDealId) {
+    return res.status(400).json({ ok: false, error: "Missing deal ID" });
+  }
+
+  let dealId = String(rawDealId).trim();
+  if (dealId.includes("_")) {
+    dealId = dealId.split("_").pop();
+  }
+  if (!/^\d+$/.test(dealId)) {
+    return res.status(400).json({ ok: false, error: "Invalid deal ID" });
+  }
+
+  res.status(200).json({ ok: true, queuedDealId: dealId });
+  scheduleDealContactsSync(dealId);
 });
 
 /**

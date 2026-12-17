@@ -7,6 +7,7 @@
  */
 
 import { pool } from "./requestStore.js";
+import { syncDealContactsForDeals } from "./dealContactsSync.js";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
@@ -930,17 +931,28 @@ export async function syncSingleInvoiceById(invoiceId, {
   }
 
   const client = await clientPool.connect();
+  let syncRes;
   try {
     await client.query("BEGIN");
-    const res = await syncSingleInvoice(client, item, { sourceType });
+    syncRes = await syncSingleInvoice(client, item, { sourceType });
     await client.query("COMMIT");
-    return res;
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
     client.release();
   }
+
+  const dealId = toId(item.parentId2) || toId(item.ufCrm_67925582298F8);
+  if (dealId && /^\d+$/.test(dealId)) {
+    try {
+      await syncDealContactsForDeals([dealId], { webhookUrl: targetUrl, clientPool, request });
+    } catch (err) {
+      console.warn(`[DealContactsSync] Ошибка синхронизации контактов сделки ${dealId}:`, err?.message || err);
+    }
+  }
+
+  return syncRes;
 }
 
 /**
@@ -999,6 +1011,7 @@ export async function syncInvoicesBatch(invoiceIds, {
   let updated = 0;
   let skipped = 0;
   const errors = [];
+  const touchedDealIds = new Set();
 
   // Разбиваем на пакеты по 50 (лимит Б24 для batch)
   for (let i = 0; i < validIds.length; i += 50) {
@@ -1044,12 +1057,23 @@ export async function syncInvoicesBatch(invoiceIds, {
         if (res.status === "inserted") inserted++;
         else if (res.status === "updated") updated++;
         else skipped++;
+
+        const dealId = toId(item.parentId2) || toId(item.ufCrm_67925582298F8);
+        if (dealId && /^\d+$/.test(dealId)) touchedDealIds.add(dealId);
       } catch (err) {
         await client.query("ROLLBACK").catch(() => {});
         errors.push({ invoiceId: id, error: err.message });
       } finally {
         client.release();
       }
+    }
+  }
+
+  if (touchedDealIds.size > 0) {
+    try {
+      await syncDealContactsForDeals([...touchedDealIds], { webhookUrl: targetUrl, clientPool, request });
+    } catch (err) {
+      console.warn(`[DealContactsSync] Ошибка пакетной синхронизации контактов сделок:`, err?.message || err);
     }
   }
 
@@ -1191,6 +1215,7 @@ export async function syncRecentInvoices({
   let updated = 0;
   let skipped = 0;
   const errors = [];
+  const touchedDealIds = new Set();
 
   for (const item of items) {
     const client = await pool.connect();
@@ -1201,11 +1226,22 @@ export async function syncRecentInvoices({
       if (res.status === "inserted") inserted++;
       else if (res.status === "updated") updated++;
       else skipped++;
+
+      const dealId = toId(item.parentId2) || toId(item.ufCrm_67925582298F8);
+      if (dealId && /^\d+$/.test(dealId)) touchedDealIds.add(dealId);
     } catch (err) {
       await client.query("ROLLBACK").catch(() => {});
       errors.push({ invoiceId: item.id, error: err.message });
     } finally {
       client.release();
+    }
+  }
+
+  if (touchedDealIds.size > 0) {
+    try {
+      await syncDealContactsForDeals([...touchedDealIds], { webhookUrl });
+    } catch (err) {
+      console.warn("[DealContactsSync] Ошибка синхронизации контактов после syncRecentInvoices:", err?.message || err);
     }
   }
 
