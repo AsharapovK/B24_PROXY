@@ -6,7 +6,10 @@ process.env.NO_LOAD_ENV = "1";
 
 const {
   normalizeDealContactBindings,
+  normalizeContactBirthDate,
   fetchDealContactsBatch,
+  fetchContactBirthDatesBatch,
+  syncContactBirthDates,
   syncDealContactsForDeals,
 } = await import("../services/dealContactsSync.js");
 
@@ -247,4 +250,119 @@ test("scheduleDealContactsSync debounces multiple updates for the same deal", as
   assert.deepEqual(batches[0].sort(), ["444", "445"]);
   assert.equal(getWebhookStatus().pendingDealContactsCount, 0);
   clearPendingSyncs();
+});
+
+test("normalizeContactBirthDate validates calendar dates and ignores empty or invalid values", () => {
+  assert.equal(normalizeContactBirthDate("1979-07-27T03:00:00+03:00"), "1979-07-27");
+  assert.equal(normalizeContactBirthDate("2001-11-08"), "2001-11-08");
+  assert.equal(normalizeContactBirthDate(""), null);
+  assert.equal(normalizeContactBirthDate(null), null);
+  assert.equal(normalizeContactBirthDate("2026-02-30"), null);
+  assert.equal(normalizeContactBirthDate("1850-01-01"), null);
+});
+
+test("fetchContactBirthDatesBatch packs 50 crm.contact.list commands per batch requesting only ID and BIRTHDATE", async () => {
+  const contactIds = Array.from({ length: 2600 }, (_, idx) => String(10000 + idx));
+  const batchCalls = [];
+
+  const mockRequest = async (_url, method, params) => {
+    assert.equal(method, "batch");
+    const keys = Object.keys(params.cmd);
+    batchCalls.push(keys.length);
+    const result = {};
+    for (const key of keys) {
+      const cmdStr = params.cmd[key];
+      assert.ok(cmdStr.startsWith("crm.contact.list?"));
+      assert.ok(cmdStr.includes("select%5B0%5D=ID"));
+      assert.ok(cmdStr.includes("select%5B1%5D=BIRTHDATE"));
+      assert.ok(!cmdStr.includes("NAME"));
+      assert.ok(!cmdStr.includes("PHONE"));
+
+      const urlObj = new URL(`https://b24.mock/${cmdStr}`);
+      const ids = [];
+      for (const [paramKey, paramVal] of urlObj.searchParams.entries()) {
+        if (paramKey.startsWith("filter[@ID]")) ids.push(paramVal);
+      }
+      result[key] = ids
+        .filter((id) => id !== "10005")
+        .map((id) => ({
+          ID: id,
+          BIRTHDATE: id === "10001" ? "" : "1992-04-15T03:00:00+03:00",
+        }));
+    }
+    return { result: { result, result_error: {} } };
+  };
+
+  const res = await fetchContactBirthDatesBatch(contactIds, {
+    webhookUrl: "https://b24.test.invalid/",
+    request: mockRequest,
+    delayMs: 0,
+  });
+
+  // 2600 contacts = 52 commands of 50 -> 2 batch requests (50 commands + 2 commands)
+  assert.deepEqual(batchCalls, [50, 2]);
+  assert.equal(res.batchRequests, 2);
+  assert.equal(res.errors.length, 0);
+  assert.equal(res.birthDates.get("10000"), "1992-04-15");
+  assert.equal(res.birthDates.get("10001"), null);
+  assert.deepEqual(res.missingContactIds, ["10005"]);
+});
+
+test("syncContactBirthDates writes birth_date without overwriting existing dates or profile_loaded_at", async () => {
+  const contacts = new Map([
+    ["10", { contact_id: "10", birth_date: null, birth_date_source: null, profile_loaded_at: null }],
+    ["20", { contact_id: "20", birth_date: "1985-03-20", birth_date_source: "b24_manual_fetch", profile_loaded_at: "2026-12-01T10:00:00Z" }],
+  ]);
+
+  const pool = {
+    connect: async () => ({
+      query: async (sql, params = []) => {
+        if (sql.includes("INSERT INTO public.b24_contacts")) {
+          const [ids, birthDates, src] = params;
+          for (let i = 0; i < ids.length; i++) {
+            const existing = contacts.get(ids[i]);
+            if (existing) {
+              if (birthDates[i]) {
+                existing.birth_date = birthDates[i];
+                existing.birth_date_source = src;
+              }
+            }
+          }
+          return { rowCount: ids.length, rows: [] };
+        }
+        return { rowCount: 0, rows: [] };
+      },
+      release: () => {},
+    }),
+  };
+
+  const summary = await syncContactBirthDates(["10", "20"], {
+    webhookUrl: "https://b24.test.invalid/",
+    clientPool: pool,
+    delayMs: 0,
+    request: async (_url, _method, params) => {
+      const key = Object.keys(params.cmd)[0];
+      return {
+        result: {
+          result: {
+            [key]: [
+              { ID: "10", BIRTHDATE: "1998-06-11T03:00:00+03:00" },
+              { ID: "20", BIRTHDATE: "" },
+            ],
+          },
+          result_error: {},
+        },
+      };
+    },
+  });
+
+  assert.equal(summary.contactsFoundInB24, 2);
+  assert.equal(summary.birthDatesFound, 1);
+  assert.equal(summary.birthDatesSaved, 1);
+  assert.equal(contacts.get("10").birth_date, "1998-06-11");
+  assert.equal(contacts.get("10").birth_date_source, "b24_sync");
+  assert.equal(contacts.get("10").profile_loaded_at, null);
+  assert.equal(contacts.get("20").birth_date, "1985-03-20");
+  assert.equal(contacts.get("20").birth_date_source, "b24_manual_fetch");
+  assert.equal(contacts.get("20").profile_loaded_at, "2026-12-01T10:00:00Z");
 });

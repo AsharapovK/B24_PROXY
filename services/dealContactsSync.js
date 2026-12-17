@@ -11,6 +11,53 @@ import { pool } from "./requestStore.js";
 const DEFAULT_WEBHOOK_URL = process.env.B24_WEBHOOK_URL || process.env.B24_WEBHOOK;
 const NUMERIC_ID_RE = /^\d+$/;
 const BATCH_CHUNK_SIZE = 50;
+const CONTACT_LIST_IDS_PER_CMD = 50;
+const CONTACT_LIST_CMDS_PER_BATCH = 50;
+
+/**
+ * Нормализует дату рождения контакта Битрикс24 в YYYY-MM-DD (или null).
+ * Без ПДн: обрабатывает только календарную дату.
+ * @param {unknown} rawBirthDate
+ * @returns {string | null}
+ */
+export function normalizeContactBirthDate(rawBirthDate) {
+  let normalized = null;
+  if (rawBirthDate instanceof Date) {
+    if (!Number.isNaN(rawBirthDate.getTime())) {
+      const y = rawBirthDate.getFullYear();
+      const m = String(rawBirthDate.getMonth() + 1).padStart(2, "0");
+      const d = String(rawBirthDate.getDate()).padStart(2, "0");
+      normalized = `${y}-${m}-${d}`;
+    }
+  } else if (typeof rawBirthDate === "string") {
+    const trimmed = rawBirthDate.trim();
+    if (trimmed) normalized = trimmed;
+  }
+
+  if (!normalized) return null;
+
+  const isoMatch = normalized.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!isoMatch) return null;
+
+  const year = Number(isoMatch[1]);
+  const month = Number(isoMatch[2]);
+  const day = Number(isoMatch[3]);
+  const maxYear = new Date().getUTCFullYear() + 1;
+  if (!Number.isFinite(year) || year < 1900 || year > maxYear || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year
+    || checkDate.getUTCMonth() + 1 !== month
+    || checkDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -211,8 +258,306 @@ export async function replaceDealContactsInTx(client, dealId, bindings, {
 }
 
 /**
+ * Пакетно запрашивает BIRTHDATE контактов из Bitrix24 через 50 команд crm.contact.list в batch.
+ * Запрашивает строго только поля ID и BIRTHDATE (без ФИО, телефонов, email и прочих ПДн).
+ */
+export async function fetchContactBirthDatesBatch(contactIds, {
+  webhookUrl = DEFAULT_WEBHOOK_URL,
+  request = callBitrixDefault,
+  delayMs = 550,
+  idsPerCommand = CONTACT_LIST_IDS_PER_CMD,
+  commandsPerBatch = CONTACT_LIST_CMDS_PER_BATCH,
+} = {}) {
+  const validIds = [...new Set(
+    (contactIds || [])
+      .map((id) => (id !== undefined && id !== null ? String(id).trim() : ""))
+      .filter((id) => NUMERIC_ID_RE.test(id))
+  )];
+
+  const safeIdsPerCmd = Math.max(1, Math.min(50, Math.trunc(idsPerCommand || CONTACT_LIST_IDS_PER_CMD)));
+  const safeCmdsPerBatch = Math.max(1, Math.min(50, Math.trunc(commandsPerBatch || CONTACT_LIST_CMDS_PER_BATCH)));
+
+  const birthDates = new Map();
+  const missingContactIds = [];
+  const errors = [];
+
+  if (validIds.length === 0) {
+    return { birthDates, missingContactIds, errors, batchRequests: 0 };
+  }
+
+  const targetUrl = webhookUrl || (request !== callBitrixDefault ? "https://b24.mock.invalid/" : undefined);
+  if (!targetUrl) {
+    throw new Error("B24_WEBHOOK_URL is required");
+  }
+
+  const subCommands = [];
+  for (let i = 0; i < validIds.length; i += safeIdsPerCmd) {
+    const chunkIds = validIds.slice(i, i + safeIdsPerCmd);
+    const params = new URLSearchParams();
+    chunkIds.forEach((id, idx) => params.append(`filter[@ID][${idx}]`, id));
+    params.append("select[0]", "ID");
+    params.append("select[1]", "BIRTHDATE");
+    params.append("start", "-1");
+    subCommands.push({
+      key: `cl_${subCommands.length}`,
+      ids: chunkIds,
+      command: `crm.contact.list?${params.toString()}`,
+    });
+  }
+
+  let batchRequests = 0;
+  for (let i = 0; i < subCommands.length; i += safeCmdsPerBatch) {
+    if (i > 0 && delayMs > 0) {
+      await sleep(delayMs);
+    }
+
+    const batchSlice = subCommands.slice(i, i + safeCmdsPerBatch);
+    const cmd = {};
+    for (const item of batchSlice) {
+      cmd[item.key] = item.command;
+    }
+
+    batchRequests++;
+    let batchData;
+    try {
+      batchData = await request(targetUrl, "batch", { halt: 0, cmd });
+    } catch (err) {
+      for (const item of batchSlice) {
+        errors.push({ cmdKey: item.key, contactIds: item.ids, error: `Batch request error: ${err.message}` });
+      }
+      continue;
+    }
+
+    if (batchData?.error) {
+      const msg = String(batchData.error_description || batchData.error);
+      for (const item of batchSlice) {
+        errors.push({ cmdKey: item.key, contactIds: item.ids, error: msg });
+      }
+      continue;
+    }
+
+    const batchResult = batchData?.result?.result || {};
+    const batchErrors = batchData?.result?.result_error || {};
+
+    for (const item of batchSlice) {
+      if (batchErrors[item.key]) {
+        const errObj = batchErrors[item.key];
+        errors.push({
+          cmdKey: item.key,
+          contactIds: item.ids,
+          error: String(errObj?.error_description || errObj?.error || errObj || "Batch item error"),
+        });
+        continue;
+      }
+
+      if (!Object.prototype.hasOwnProperty.call(batchResult, item.key)) {
+        errors.push({
+          cmdKey: item.key,
+          contactIds: item.ids,
+          error: `Missing batch result for ${item.key}`,
+        });
+        continue;
+      }
+
+      const rawRows = Array.isArray(batchResult[item.key]) ? batchResult[item.key] : [];
+      const seenInCmd = new Set();
+      for (const row of rawRows) {
+        const cid = row?.ID !== undefined && row?.ID !== null ? String(row.ID).trim() : "";
+        if (!NUMERIC_ID_RE.test(cid)) continue;
+        seenInCmd.add(cid);
+        birthDates.set(cid, normalizeContactBirthDate(row?.BIRTHDATE));
+      }
+
+      for (const reqId of item.ids) {
+        if (!seenInCmd.has(reqId)) {
+          missingContactIds.push(reqId);
+        }
+      }
+    }
+  }
+
+  return { birthDates, missingContactIds, errors, batchRequests };
+}
+
+/**
+ * Транзакционно сохраняет только contact_id и birth_date в public.b24_contacts (без ПДн).
+ * Не перезаписывает уже известную дату рождения на null и не затрагивает profile_loaded_at.
+ */
+export async function upsertContactBirthDatesInTx(client, contactBirthDates, {
+  source = "b24_sync",
+} = {}) {
+  const safeSource = source === "b24_manual_fetch" ? "b24_manual_fetch" : "b24_sync";
+  const entries = contactBirthDates instanceof Map
+    ? [...contactBirthDates.entries()].map(([contactId, birthDate]) => ({ contactId, birthDate }))
+    : Array.isArray(contactBirthDates)
+      ? contactBirthDates
+      : [];
+
+  const clean = entries
+    .map((e) => ({
+      contactId: e?.contactId !== undefined && e?.contactId !== null ? String(e.contactId).trim() : "",
+      birthDate: normalizeContactBirthDate(e?.birthDate),
+    }))
+    .filter((e) => NUMERIC_ID_RE.test(e.contactId));
+
+  if (clean.length === 0) {
+    return { contactsUpdated: 0, birthDatesSaved: 0 };
+  }
+
+  const withBirthDateCount = clean.filter((e) => e.birthDate !== null).length;
+
+  await client.query(
+    `INSERT INTO public.b24_contacts (contact_id, birth_date, birth_date_source, updated_at)
+     SELECT
+       u.contact_id,
+       u.birth_date::date,
+       CASE WHEN u.birth_date IS NOT NULL THEN $3 ELSE NULL END,
+       now()
+     FROM unnest($1::text[], $2::text[]) AS u(contact_id, birth_date)
+     ON CONFLICT (contact_id) DO UPDATE
+       SET birth_date = COALESCE(EXCLUDED.birth_date, public.b24_contacts.birth_date),
+           birth_date_source = CASE
+             WHEN EXCLUDED.birth_date IS NOT NULL THEN $3
+             ELSE public.b24_contacts.birth_date_source
+           END,
+           updated_at = now()`,
+    [
+      clean.map((e) => e.contactId),
+      clean.map((e) => e.birthDate),
+      safeSource,
+    ]
+  );
+
+  return {
+    contactsUpdated: clean.length,
+    birthDatesSaved: withBirthDateCount,
+  };
+}
+
+/**
+ * Синхронизирует даты рождения контактов через 50 crm.contact.list в batch и сохраняет в БД.
+ */
+export async function syncContactBirthDates(contactIds, {
+  webhookUrl = DEFAULT_WEBHOOK_URL,
+  clientPool = pool,
+  request = callBitrixDefault,
+  delayMs = 550,
+  source = "b24_sync",
+  dryRun = false,
+  idsPerCommand = CONTACT_LIST_IDS_PER_CMD,
+  commandsPerBatch = CONTACT_LIST_CMDS_PER_BATCH,
+  onProgress = null,
+} = {}) {
+  const validIds = [...new Set(
+    (contactIds || [])
+      .map((id) => (id !== undefined && id !== null ? String(id).trim() : ""))
+      .filter((id) => NUMERIC_ID_RE.test(id))
+  )];
+
+  const safeIdsPerCmd = Math.max(1, Math.min(50, Math.trunc(idsPerCommand || CONTACT_LIST_IDS_PER_CMD)));
+  const safeCmdsPerBatch = Math.max(1, Math.min(50, Math.trunc(commandsPerBatch || CONTACT_LIST_CMDS_PER_BATCH)));
+  const contactsPerBatch = safeIdsPerCmd * safeCmdsPerBatch;
+
+  if (validIds.length === 0) {
+    return {
+      contactsRequested: 0,
+      contactsFoundInB24: 0,
+      contactsMissingInB24: 0,
+      birthDatesFound: 0,
+      birthDatesSaved: 0,
+      batchRequests: 0,
+      errors: [],
+      skippedMissingTable: false,
+    };
+  }
+
+  let contactsFoundInB24 = 0;
+  let contactsMissingInB24 = 0;
+  let birthDatesFound = 0;
+  let birthDatesSaved = 0;
+  let batchRequests = 0;
+  let skippedMissingTable = false;
+  const allErrors = [];
+
+  for (let i = 0; i < validIds.length; i += contactsPerBatch) {
+    if (i > 0 && delayMs > 0) {
+      await sleep(delayMs);
+    }
+
+    const chunk = validIds.slice(i, i + contactsPerBatch);
+    const {
+      birthDates,
+      missingContactIds,
+      errors,
+      batchRequests: chunkBatches,
+    } = await fetchContactBirthDatesBatch(chunk, {
+      webhookUrl,
+      request,
+      delayMs: 0,
+      idsPerCommand: safeIdsPerCmd,
+      commandsPerBatch: safeCmdsPerBatch,
+    });
+
+    batchRequests += chunkBatches;
+    allErrors.push(...errors);
+    contactsFoundInB24 += birthDates.size;
+    contactsMissingInB24 += missingContactIds.length;
+
+    let chunkWithBirthDate = 0;
+    for (const bd of birthDates.values()) {
+      if (bd) chunkWithBirthDate++;
+    }
+    birthDatesFound += chunkWithBirthDate;
+
+    if (!dryRun && !skippedMissingTable && birthDates.size > 0) {
+      const client = await clientPool.connect();
+      try {
+        await client.query("BEGIN");
+        const saved = await upsertContactBirthDatesInTx(client, birthDates, { source });
+        await client.query("COMMIT");
+        birthDatesSaved += saved.birthDatesSaved;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        if (err?.code === "42P01") {
+          skippedMissingTable = true;
+        } else {
+          throw err;
+        }
+      } finally {
+        client.release();
+      }
+    }
+
+    if (typeof onProgress === "function") {
+      onProgress({
+        processedContacts: Math.min(i + chunk.length, validIds.length),
+        totalContacts: validIds.length,
+        contactsFoundInB24,
+        contactsMissingInB24,
+        birthDatesFound,
+        birthDatesSaved,
+        batchRequests,
+        errorsCount: allErrors.length,
+      });
+    }
+  }
+
+  return {
+    contactsRequested: validIds.length,
+    contactsFoundInB24,
+    contactsMissingInB24,
+    birthDatesFound,
+    birthDatesSaved: skippedMissingTable ? 0 : birthDatesSaved,
+    batchRequests,
+    errors: allErrors,
+    skippedMissingTable,
+  };
+}
+
+/**
  * Синхронизирует связи сделок с контактами для списка dealId.
  * Обрабатывает и коммитит данные порциями по 50 сделок, чтобы не держать длинную транзакцию.
+ * При syncBirthDates=true дополнительно подтягивает birth_date (без ПДн) для контактов без даты рождения.
  * Безопасно пропускает запись при отсутствии миграции 018 (PostgreSQL 42P01).
  */
 export async function syncDealContactsForDeals(dealIds, {
@@ -222,6 +567,7 @@ export async function syncDealContactsForDeals(dealIds, {
   delayMs = 550,
   source = "b24_sync",
   dryRun = false,
+  syncBirthDates = true,
   onProgress = null,
 } = {}) {
   const validDealIds = [...new Set(
@@ -237,6 +583,7 @@ export async function syncDealContactsForDeals(dealIds, {
       dealsWithContacts: 0,
       linksSaved: 0,
       uniqueContacts: 0,
+      birthDatesSynced: 0,
       errors: [],
       skippedMissingTable: false,
     };
@@ -247,6 +594,7 @@ export async function syncDealContactsForDeals(dealIds, {
   let dealsSynced = 0;
   let dealsWithContacts = 0;
   let linksSaved = 0;
+  let birthDatesSynced = 0;
   let skippedMissingTable = false;
 
   for (let i = 0; i < validDealIds.length; i += BATCH_CHUNK_SIZE) {
@@ -262,18 +610,35 @@ export async function syncDealContactsForDeals(dealIds, {
     });
     allErrors.push(...errors);
 
+    const chunkContactIds = new Set();
     for (const bindings of byDeal.values()) {
       if (bindings.length > 0) dealsWithContacts++;
       linksSaved += bindings.length;
-      for (const b of bindings) uniqueContacts.add(b.contactId);
+      for (const b of bindings) {
+        uniqueContacts.add(b.contactId);
+        chunkContactIds.add(b.contactId);
+      }
     }
 
+    let missingBirthDateContactIds = [];
     if (!dryRun && !skippedMissingTable && byDeal.size > 0) {
       const client = await clientPool.connect();
       try {
         await client.query("BEGIN");
         for (const [dealId, bindings] of byDeal.entries()) {
           await replaceDealContactsInTx(client, dealId, bindings, { source });
+        }
+        if (syncBirthDates && chunkContactIds.size > 0) {
+          const missingRes = await client.query(
+            `SELECT contact_id
+             FROM public.b24_contacts
+             WHERE contact_id = ANY($1::text[])
+               AND birth_date IS NULL`,
+            [[...chunkContactIds]]
+          );
+          missingBirthDateContactIds = (missingRes?.rows || [])
+            .map((r) => (r?.contact_id ? String(r.contact_id).trim() : ""))
+            .filter((id) => NUMERIC_ID_RE.test(id));
         }
         await client.query("COMMIT");
       } catch (err) {
@@ -288,6 +653,22 @@ export async function syncDealContactsForDeals(dealIds, {
       }
     }
 
+    if (!dryRun && !skippedMissingTable && syncBirthDates && missingBirthDateContactIds.length > 0) {
+      try {
+        const bdSummary = await syncContactBirthDates(missingBirthDateContactIds, {
+          webhookUrl,
+          clientPool,
+          request,
+          delayMs,
+          source: "b24_sync",
+          dryRun: false,
+        });
+        birthDatesSynced += bdSummary.birthDatesSaved;
+      } catch (err) {
+        console.warn("[DealContactsSync] Не удалось догрузить birth_date контактов:", err?.message || err);
+      }
+    }
+
     if (!skippedMissingTable) {
       dealsSynced += byDeal.size;
     }
@@ -299,6 +680,7 @@ export async function syncDealContactsForDeals(dealIds, {
         dealsSynced,
         linksSaved,
         uniqueContacts: uniqueContacts.size,
+        birthDatesSynced,
         errorsCount: allErrors.length,
       });
     }
@@ -310,6 +692,7 @@ export async function syncDealContactsForDeals(dealIds, {
     dealsWithContacts: skippedMissingTable ? 0 : dealsWithContacts,
     linksSaved: skippedMissingTable ? 0 : linksSaved,
     uniqueContacts: uniqueContacts.size,
+    birthDatesSynced: skippedMissingTable ? 0 : birthDatesSynced,
     errors: allErrors,
     skippedMissingTable,
   };
